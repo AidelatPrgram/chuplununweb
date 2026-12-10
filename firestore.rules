@@ -1,0 +1,259 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function profilePath() { return /databases/$(database)/documents/usuarios/$(request.auth.uid); }
+    function hasProfile() { return signedIn() && exists(profilePath()); }
+    function me() { return get(profilePath()).data; }
+    function active() { return hasProfile() && me().activo == true; }
+    function superAdmin() { return active() && me().tipo == 'superadmin'; }
+    function permission(key) { return superAdmin() || (active() && me().permisos[key] == true); }
+    function branchAccess(sedeId) { return superAdmin() || (active() && sedeId in me().sedes); }
+    function branchAdmin(sedeId) { return superAdmin() || (active() && me().rolNombre in ['Encargado', 'Administrador de sede'] && sedeId in me().sedes); }
+    function validBranchList(branches) { return branches is list && branches.size() >= 1 && branches.size() <= 2 && branches.hasOnly(['maicao', 'bogota']); }
+    function webAdminPath(uid) { return /databases/$(database)/documents/web_admins/$(uid); }
+    function webSuperAdmin() {
+      return signedIn()
+        && exists(webAdminPath(request.auth.uid))
+        && get(webAdminPath(request.auth.uid)).data.active == true
+        && get(webAdminPath(request.auth.uid)).data.role == 'superadmin';
+    }
+    function customerPath(uid) { return /databases/$(database)/documents/web_customers/$(uid); }
+    function ownsWebCustomer(uid) {
+      return signedIn()
+        && request.auth.token.email_verified == true
+        && uid == request.auth.uid
+        && exists(customerPath(uid))
+        && get(customerPath(uid)).data.email == request.auth.token.email;
+    }
+    function validWebCustomer(uid, isCreate) {
+      let data = request.resource.data;
+      return signedIn()
+        && request.auth.token.email_verified == true
+        && uid == request.auth.uid
+        && data.keys().hasOnly(['name', 'email', 'whatsapp', 'createdAt', 'updatedAt'])
+        && data.keys().hasAll(['name', 'email', 'whatsapp', 'createdAt', 'updatedAt'])
+        && data.name is string
+        && data.name.size() > 0
+        && data.name.size() <= 100
+        && data.email == request.auth.token.email
+        && data.whatsapp is string
+        && data.whatsapp.size() >= 7
+        && data.whatsapp.size() <= 25
+        && data.updatedAt == request.time
+        && (isCreate
+          ? data.createdAt == request.time
+          : data.createdAt == resource.data.createdAt);
+    }
+    function validWebOrder() {
+      let data = request.resource.data;
+      let profile = get(customerPath(request.auth.uid)).data;
+      return ownsWebCustomer(request.auth.uid)
+        && data.keys().hasOnly([
+          'customerUid', 'customerName', 'customerEmail', 'customerPhone',
+          'orderType', 'paymentMethod', 'deliveryAddress', 'tableNumber',
+          'items', 'total', 'status', 'createdAt'
+        ])
+        && data.keys().hasAll([
+          'customerUid', 'customerName', 'customerEmail', 'customerPhone',
+          'orderType', 'paymentMethod', 'items', 'total', 'status', 'createdAt'
+        ])
+        && data.customerUid == request.auth.uid
+        && data.customerName == profile.name
+        && data.customerEmail == profile.email
+        && data.customerPhone == profile.whatsapp
+        && data.orderType in ['Domicilio', 'En el local']
+        && data.paymentMethod is string
+        && data.paymentMethod.size() > 0
+        && (data.orderType != 'Domicilio'
+          || (data.deliveryAddress is string && data.deliveryAddress.size() > 0))
+        && data.items is list
+        && data.items.size() > 0
+        && data.items.size() <= 30
+        && data.total is int
+        && data.total > 0
+        && data.status == 'prepared_for_whatsapp'
+        && data.createdAt == request.time;
+    }
+
+    match /usuarios/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || superAdmin());
+      allow create: if superAdmin() && request.resource.data.tipo == 'trabajador' && request.resource.data.activo == true && validBranchList(request.resource.data.sedes) && request.resource.data.email is string && request.resource.data.nombre is string && request.resource.data.permisos is map;
+      allow update: if superAdmin() && resource.data.tipo != 'superadmin' && request.resource.data.tipo == resource.data.tipo && request.resource.data.email == resource.data.email && validBranchList(request.resource.data.sedes) && request.resource.data.permisos is map;
+      allow delete: if superAdmin() && resource.data.tipo != 'superadmin';
+    }
+
+    match /configuracion_global/{id} {
+      allow read: if active();
+      allow create, update: if superAdmin() && id == 'control_facturas';
+      allow delete: if false;
+    }
+
+    match /sedes/{sedeId} {
+      allow read: if branchAccess(sedeId);
+      allow create, update: if superAdmin();
+      allow delete: if false;
+
+      match /categorias/{id} {
+        allow read: if branchAccess(sedeId) && (permission('productos.ver') || permission('ventas.ver'));
+        allow create: if branchAccess(sedeId) && permission('productos.crear');
+        allow update: if branchAccess(sedeId) && permission('productos.editar');
+        allow delete: if branchAccess(sedeId) && permission('productos.editar');
+      }
+      match /productos/{id} {
+        allow read: if branchAccess(sedeId) && (permission('productos.ver') || permission('ventas.ver'));
+        allow create: if branchAccess(sedeId) && permission('productos.crear') && request.resource.data.sedeId == sedeId;
+        allow update: if branchAccess(sedeId) && permission('productos.editar') && request.resource.data.sedeId == resource.data.sedeId;
+        allow delete: if branchAccess(sedeId) && permission('productos.editar');
+      }
+      match /inventario/{id} {
+        allow read: if branchAccess(sedeId) && (permission('inventario.ver') || permission('ventas.crear') || permission('productos.editar'));
+        allow create: if branchAccess(sedeId) && permission('inventario.ajustar') && request.resource.data.sedeId == sedeId;
+        allow update: if branchAccess(sedeId) && (
+          permission('inventario.ajustar') ||
+          (permission('ventas.crear')
+            && request.resource.data.sedeId == resource.data.sedeId
+            && request.resource.data.stock <= resource.data.stock
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['stock', 'actualizadoEn']))
+        );
+        allow delete: if branchAccess(sedeId) && permission('inventario.ajustar');
+      }
+      match /cocina/{id} {
+        allow read: if branchAccess(sedeId) && (permission('ventas.ver') || permission('mesas.ver'));
+        allow create: if branchAccess(sedeId) && permission('ventas.crear') && request.resource.data.sedeId == sedeId;
+        allow update: if branchAccess(sedeId) && (permission('ventas.editar') || permission('mesas.gestionar')) && request.resource.data.sedeId == resource.data.sedeId;
+        allow delete: if branchAccess(sedeId) && (permission('ventas.editar') || permission('mesas.gestionar'));
+      }
+      match /ventas/{id} {
+        allow read: if branchAccess(sedeId) && permission('ventas.ver');
+        allow create: if branchAccess(sedeId) && permission('ventas.crear') && request.resource.data.sedeId == sedeId && request.resource.data.creadoPor == request.auth.uid;
+        allow update: if branchAccess(sedeId) && permission('ventas.editar') && request.resource.data.sedeId == resource.data.sedeId && request.resource.data.creadoPor == resource.data.creadoPor;
+        allow delete: if false;
+      }
+      match /consecutivos_factura/{dia} {
+        allow read, create, update: if branchAccess(sedeId)
+          && (permission('ventas.crear') || permission('ventas.editar') || branchAdmin(sedeId));
+        allow delete: if false;
+      }
+      match /domiciliarios/{id} {
+        allow read: if branchAccess(sedeId) && (permission('ventas.ver') || permission('ventas.crear'));
+        allow create: if branchAccess(sedeId) && permission('ventas.editar')
+          && request.resource.data.sedeId == sedeId
+          && request.resource.data.nombre is string
+          && request.resource.data.telefono is string;
+        allow update: if branchAccess(sedeId) && permission('ventas.editar')
+          && request.resource.data.sedeId == resource.data.sedeId;
+        allow delete: if branchAccess(sedeId) && permission('ventas.editar');
+      }
+      match /clientes/{id} {
+        allow read: if branchAccess(sedeId) && (permission('ventas.ver') || permission('ventas.crear'));
+        allow create: if branchAccess(sedeId) && permission('ventas.crear')
+          && request.resource.data.sedeId == sedeId
+          && request.resource.data.nombre is string
+          && request.resource.data.nombre.size() > 0
+          && request.resource.data.telefono is string;
+        allow update, delete: if superAdmin();
+      }
+      match /solicitudes_eliminacion_factura/{requestId} {
+        allow read: if branchAdmin(sedeId);
+        allow create: if branchAccess(sedeId)
+          && permission('reporte_dia.ver')
+          && request.resource.data.sedeId == sedeId
+          && request.resource.data.ventaId is string
+          && request.resource.data.factura is string
+          && request.resource.data.observaciones is string
+          && request.resource.data.solicitadoPor == request.auth.uid
+          && request.resource.data.estado == 'pendiente';
+        allow update: if branchAdmin(sedeId)
+          && resource.data.estado == 'pendiente'
+          && request.resource.data.diff(resource.data).affectedKeys()
+              .hasOnly(['estado', 'resueltoPor', 'resueltoPorNombre', 'resueltoEn'])
+          && request.resource.data.estado in ['aprobada', 'rechazada'];
+        allow delete: if false;
+      }
+      match /gastos/{id} {
+        allow read: if branchAccess(sedeId) && (permission('gastos.ver') || permission('reporte_dia.ver'));
+        allow create: if branchAccess(sedeId) && permission('gastos.crear') && request.resource.data.sedeId == sedeId && request.resource.data.creadoPor == request.auth.uid;
+        allow update: if branchAccess(sedeId) && permission('gastos.editar') && request.resource.data.sedeId == resource.data.sedeId;
+        allow delete: if branchAccess(sedeId) && permission('gastos.editar');
+      }
+      match /mesas/{id} {
+        allow read: if branchAccess(sedeId) && permission('mesas.ver');
+        allow create, update: if branchAccess(sedeId) && permission('mesas.gestionar');
+        allow delete: if branchAccess(sedeId) && permission('mesas.gestionar');
+      }
+      match /resumenes_diarios/{fechaId} {
+        allow read: if branchAccess(sedeId) && (permission('dashboard.ver') || permission('reporte_dia.ver') || permission('finanzas.ver'));
+        // El agregado financiero se mantiene protegido. En esta fase solo el
+        // superadmin lo actualiza; las ventas siguen siendo la fuente de verdad.
+        allow create, update: if superAdmin();
+        allow delete: if false;
+      }
+      match /configuracion/{configId} {
+        allow read: if branchAccess(sedeId);
+        allow create, update: if branchAccess(sedeId) && permission('factura.diseno');
+        allow delete: if false;
+      }
+      match /configuracion/metodos_pago/items/{id} {
+        allow read: if branchAccess(sedeId) && (permission('ventas.ver') || superAdmin());
+        allow create, update, delete: if superAdmin();
+      }
+      match /configuracion/tipos_gasto/items/{id} {
+        allow read: if branchAccess(sedeId) && permission('gastos.ver');
+        allow create, update, delete: if branchAccess(sedeId) && permission('gastos.editar');
+      }
+      match /configuracion/medidas/items/{id} {
+        allow read: if branchAccess(sedeId) && permission('productos.ver');
+        allow create, update, delete: if branchAccess(sedeId) && permission('productos.editar');
+      }
+      match /configuracion/inventario_categorias/items/{id} {
+        allow read: if branchAccess(sedeId) && permission('inventario.ver');
+        allow create, update, delete: if branchAccess(sedeId) && permission('inventario.ajustar');
+      }
+      match /configuracion/gastos_fijos/items/{id} {
+        allow read: if branchAccess(sedeId) && permission('gastos.ver');
+        allow create, update, delete: if branchAccess(sedeId) && permission('gastos.editar');
+      }
+      match /{document=**} { allow read, write: if false; }
+    }
+
+    match /roles/{id} { allow read, create, update: if superAdmin(); allow delete: if false; }
+    match /auditoria/{id} { allow read: if superAdmin(); allow create: if active() && request.resource.data.actorUid == request.auth.uid; allow update, delete: if false; }
+
+    match /web_admins/{uid} {
+      allow read: if signedIn() && request.auth.uid == uid;
+      allow write: if false;
+    }
+    match /web_products/{productId} {
+      allow read: if true;
+      allow create, update, delete: if webSuperAdmin();
+    }
+    match /web_categories/{categoryId} {
+      allow read: if true;
+      allow create, update, delete: if webSuperAdmin();
+    }
+    match /web_settings/{settingsId} {
+      allow read: if settingsId == 'public';
+      allow create, update: if settingsId == 'public' && webSuperAdmin();
+      allow delete: if false;
+    }
+    match /web_banners/{bannerId} {
+      allow read: if bannerId == 'daily_promotion';
+      allow create, update: if bannerId == 'daily_promotion' && webSuperAdmin();
+      allow delete: if false;
+    }
+    match /web_customers/{uid} {
+      allow read: if webSuperAdmin() || (signedIn() && request.auth.uid == uid);
+      allow create: if validWebCustomer(uid, true);
+      allow update: if validWebCustomer(uid, false);
+      allow delete: if webSuperAdmin();
+    }
+    match /web_orders/{orderId} {
+      allow read: if webSuperAdmin()
+        || (signedIn() && resource.data.customerUid == request.auth.uid);
+      allow create: if validWebOrder();
+      allow update, delete: if webSuperAdmin();
+    }
+    match /{document=**} { allow read, write: if false; }
+  }
+}
